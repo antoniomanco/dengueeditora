@@ -1,18 +1,24 @@
 // API pública de solo lectura: sirve lo que guardó la función programada.
-//   /api/dengue                       todo
-//   /api/dengue/resumen               versión liviana (para el interactivo)
-//   /api/dengue/nacional
-//   /api/dengue/departamentos/piura
-//   /api/dengue/diris/diris-lima-norte
-//   /api/dengue/estado
-//   /api/dengue/historico             lista de fechas
-//   /api/dengue/historico/2026-12-01
+// {enf} = dengue | leptospirosis
+//   /api/{enf}                        todo
+//   /api/{enf}/resumen                versión liviana (para el interactivo)
+//   /api/{enf}/nacional
+//   /api/{enf}/departamentos/piura
+//   /api/{enf}/diris/diris-lima-norte
+//   /api/{enf}/estado
+//   /api/{enf}/historico              lista de fechas
+//   /api/{enf}/historico/2026-12-14
 import { getStore } from '@netlify/blobs';
 import parserMod from '../../parser.js';
 
 const { fechaClave, compactarAnterior } = parserMod;
 
-const CORS = process.env.CORS_ORIGIN || '*'; // en Netlify: Site settings > Environment variables
+const CLAVES = {
+  dengue: { datos: 'dengue', resumen: 'dengue-resumen', estado: 'estado', hist: 'historico/' },
+  leptospirosis: { datos: 'leptospirosis', resumen: 'leptospirosis-resumen', estado: 'estado-leptospirosis', hist: 'historico-leptospirosis/' },
+};
+
+const CORS = process.env.CORS_ORIGIN || '*'; // en Netlify: Project configuration > Environment variables
 
 const json = (code, obj, maxAge = 60) =>
   new Response(JSON.stringify(obj), {
@@ -28,48 +34,52 @@ const json = (code, obj, maxAge = 60) =>
 export default async (req) => {
   if (req.method === 'OPTIONS') return json(204, {});
   const store = getStore('dengue');
-  const p = new URL(req.url).pathname.replace(/\/+$/, '');
-  let m;
+  const partes = new URL(req.url).pathname.replace(/\/+$/, '').split('/').slice(2); // ['dengue', 'resumen', ...]
+  const enf = partes[0];
+  const c = CLAVES[enf];
+  if (!c) return json(404, { error: 'Enfermedad no disponible', disponibles: Object.keys(CLAVES) });
+  const ruta = '/' + partes.slice(1).join('/');
 
-  if (p === '/api/dengue/estado') {
-    const { etag, hash, ...visible } = (await store.get('estado', { type: 'json' })) || {};
-    return json(200, { ...visible, intervalo_minutos: 10 }, 30);
+  if (ruta === '/estado') {
+    const { hash, etag, ...visible } = (await store.get(c.estado, { type: 'json' })) || {};
+    return json(200, { enfermedad: enf, ...visible, intervalo_minutos: 10 }, 30);
   }
-  if (p === '/api/dengue/resumen') {
-    const r = await store.get('dengue-resumen', { type: 'json' });
+  if (ruta === '/resumen') {
+    const r = await store.get(c.resumen, { type: 'json' });
     if (!r) return json(503, { error: 'Datos aún no disponibles' }, 0);
     if (r.anterior === undefined) {
       // Resúmenes guardados antes de esta mejora: se completa una vez con el histórico
       const actual = fechaClave(r.corte && r.corte.fecha);
-      const { blobs } = await store.list({ prefix: 'historico/' });
-      const previas = blobs.map((b) => b.key.replace('historico/', '')).filter((k) => k < actual).sort();
-      r.anterior = previas.length ? compactarAnterior(await store.get('historico/' + previas[previas.length - 1], { type: 'json' })) : null;
-      if (r.anterior) await store.setJSON('dengue-resumen', r);
+      const { blobs } = await store.list({ prefix: c.hist });
+      const previas = blobs.map((b) => b.key.slice(c.hist.length)).filter((k) => k < actual).sort();
+      r.anterior = previas.length ? compactarAnterior(await store.get(c.hist + previas[previas.length - 1], { type: 'json' })) : null;
+      if (r.anterior) await store.setJSON(c.resumen, r);
     }
     return json(200, r);
   }
-  if (p === '/api/dengue/historico') {
-    const { blobs } = await store.list({ prefix: 'historico/' });
-    return json(200, { fechas: blobs.map((b) => b.key.replace('historico/', '')).sort() });
+  if (ruta === '/historico') {
+    const { blobs } = await store.list({ prefix: c.hist });
+    return json(200, { fechas: blobs.map((b) => b.key.slice(c.hist.length)).sort() });
   }
-  if ((m = p.match(/^\/api\/dengue\/historico\/(\d{4}-\d{2}-\d{2})$/))) {
-    const h = await store.get('historico/' + m[1], { type: 'json' });
+  let m;
+  if ((m = ruta.match(/^\/historico\/(\d{4}-\d{2}-\d{2})$/))) {
+    const h = await store.get(c.hist + m[1], { type: 'json' });
     return h ? json(200, h, 86400) : json(404, { error: 'Sin datos para esa fecha' });
   }
 
-  const d = await store.get('dengue', { type: 'json' });
+  const d = await store.get(c.datos, { type: 'json' });
   if (!d) return json(503, { error: 'Datos aún no disponibles' }, 0);
-  if (p === '/api/dengue') return json(200, d);
-  if (p === '/api/dengue/nacional') return json(200, { corte: d.corte, ...d.nacional });
-  if ((m = p.match(/^\/api\/dengue\/departamentos\/([^/]+)$/))) {
+  if (ruta === '/') return json(200, d);
+  if (ruta === '/nacional') return json(200, { corte: d.corte, ...d.nacional });
+  if ((m = ruta.match(/^\/departamentos\/([^/]+)$/))) {
     const x = d.departamentos[decodeURIComponent(m[1])];
     return x ? json(200, { corte: d.corte, ...x }) : json(404, { error: 'No existe', disponibles: Object.keys(d.departamentos) });
   }
-  if ((m = p.match(/^\/api\/dengue\/diris\/([^/]+)$/))) {
+  if ((m = ruta.match(/^\/diris\/([^/]+)$/))) {
     const x = d.diris[m[1]];
     return x ? json(200, { corte: d.corte, ...x }) : json(404, { error: 'No existe', disponibles: Object.keys(d.diris) });
   }
   return json(404, { error: 'Ruta no encontrada' });
 };
 
-export const config = { path: ['/api/dengue', '/api/dengue/*'] };
+export const config = { path: ['/api/dengue', '/api/dengue/*', '/api/leptospirosis', '/api/leptospirosis/*'] };

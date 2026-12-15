@@ -1,15 +1,9 @@
 {
   "name": "dengue-andina",
   "version": "1.0.0",
-  "description": "Extrae los datos de la Sala situacional diaria de dengue (CDC-MINSA) y los expone como API JSON",
-  "main": "server.js",
-  "scripts": {
-    "start": "node server.js",
-    "actualizar": "node extractor.js",
-    "forzar": "node extractor.js --forzar"
-  },
+  "description": "Interactivo de dengue y leptospirosis: datos de la Sala Situacional Diaria del CDC-MINSA",
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   },
   "license": "MIT",
   "dependencies": {

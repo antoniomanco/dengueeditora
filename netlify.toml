@@ -5,4 +5,4 @@
 
 [functions]
   node_bundler = "esbuild"
-  included_files = ["parser.js"]
+  included_files = ["parser.js", "shiny.js"]

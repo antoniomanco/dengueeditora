@@ -1,6 +1,7 @@
 /**
- * Parser de la "Sala situacional diaria de dengue" (CDC-MINSA / DGE)
- * https://app7.dge.gob.pe/maps2/sala_diaria_dengue.html
+ * Parser de la "Sala situacional diaria" de dengue y leptospirosis (CDC-MINSA / DGE)
+ * Fuente actual: https://app7.dge.gob.pe/maps2/shiny_sala_diaria_web/ (ver convertirShiny)
+ * Fuente anterior (ya no se actualiza): https://app7.dge.gob.pe/maps2/sala_diaria_dengue.html
  *
  * La página NO usa una API: es un HTML estático generado con R (flexdashboard)
  * que trae todos los datos incrustados en bloques
@@ -174,12 +175,190 @@ function parseSalaDengue(html) {
   return resultado;
 }
 
+
+/* ===================================================================
+ * NUEVA FUENTE (desde dic. 2026): aplicación Shiny
+ * https://app7.dge.gob.pe/maps2/shiny_sala_diaria_web/?enf=dengue
+ * Los datos llegan por WebSocket como "values" de Shiny (ver shiny.js).
+ * convertirShiny() los lleva al mismo formato que usan los interactivos.
+ * =================================================================== */
+
+const MESES = { enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6, julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12 };
+const sinAst = (s) => String(s == null ? '' : s).replace(/\*+/g, '').trim();
+const idDe = (nombre) => sinAst(nombre).toLowerCase().replace(/\s+/g, '-');
+const textoPlano = (html) => decodeEntities(String(html || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+const htmlDe = (v) => (v == null ? '' : typeof v === 'string' ? v : v.html || '');
+const filasDe = (v) => {
+  const d = v && v.x && v.x.tag && v.x.tag.attribs && v.x.tag.attribs.data;
+  return d ? columnsToRows(d) : [];
+};
+
+/** "(*) Hasta el 14 de diciembre del 2026  Hora de corte: 08:00" -> {fecha:'14-12-2026', hora:'08:00'} */
+function corteDe(texto) {
+  const t = textoPlano(texto);
+  const m = /(\d{1,2})\s+de\s+([a-záéíóú]+)\s+del?\s+(\d{4})/i.exec(t);
+  const h = /corte:\s*(\d{1,2}:\d{2})/i.exec(t);
+  if (!m) return null;
+  const mes = MESES[m[2].toLowerCase()];
+  if (!mes) return null;
+  return { fecha: `${String(m[1]).padStart(2, '0')}-${String(mes).padStart(2, '0')}-${m[3]}`, hora: h ? h[1] : null };
+}
+
+/** Lee las tarjetas de indicadores (kpi_row): { casos_totales: {total, sub:{confirmados, probables}}, ... } */
+function leerKpis(html) {
+  const out = {};
+  const tarjetas = String(html || '').split(/<div class="card kpi-/).slice(1);
+  for (const t of tarjetas) {
+    const total = /kpi-(?:split|single)-total"[^>]*>([^<]*)</.exec(t);
+    const titulo = /kpi-(?:split|single)-title"[^>]*>([^<]*)</.exec(t);
+    if (!total || !titulo) continue;
+    const sub = {};
+    const re = /kpi-split-label"[^>]*>([^<]*)<[\s\S]*?kpi-split-val"[^>]*>([^<]*)</g;
+    let m;
+    while ((m = re.exec(t))) sub[slug(decodeEntities(m[1]))] = toNum(decodeEntities(m[2]));
+    out[slug(decodeEntities(titulo[1]))] = { total: toNum(decodeEntities(total[1])), sub };
+  }
+  return out;
+}
+
+/** Gráfico echarts por departamento (SE01/25 ... SE49/26, series Confirmado/Probable) -> formato de tendencia */
+function tendenciaTerritorial(widget) {
+  const o = widget && widget.x && widget.x.opts;
+  if (!o || !o.series) return null;
+  const cats = (o.xAxis && o.xAxis[0] && o.xAxis[0].data) || [];
+  const s2025 = Array(53).fill(null), conf = Array(53).fill(null), prob = Array(53).fill(null);
+  for (const s of o.series) {
+    const esConf = /^confirm/i.test(s.name), esProb = /^probab/i.test(s.name);
+    (s.data || []).forEach((d, i) => {
+      const par = d && d.value ? d.value : [cats[i], d];
+      const m = /SE(\d+)\/(\d+)/.exec(par[0]);
+      if (!m) return;
+      const se = Number(m[1]) - 1, anio = Number(m[2]), val = toNum(par[par.length - 1]);
+      if (typeof val !== 'number' || se < 0 || se > 52) return;
+      if (anio === 25) s2025[se] = (s2025[se] || 0) + val;
+      else if (anio === 26) { if (esConf) conf[se] = val; else if (esProb) prob[se] = val; }
+    });
+  }
+  return {
+    categorias: Array.from({ length: 53 }, (_, i) => String(i + 1)),
+    series: [{ nombre: '2025', valores: s2025 }, { nombre: '2026 Conf.', valores: conf }, { nombre: '2026 Prob.', valores: prob }],
+  };
+}
+
+const nombreDiris = (n) => sinAst(n).toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase()).replace(/^Diris/, 'DIRIS');
+
+/**
+ * Convierte los "values" de la sala Shiny en el formato de datos del interactivo.
+ * @param {object} v    values recibidos (claves "tab-...")
+ * @param {string} enf  'dengue' | 'leptospirosis'
+ */
+function convertirShiny(v, enf) {
+  const g = (k) => v['tab-' + k];
+  const esLepto = enf === 'leptospirosis';
+  const corte = corteDe(htmlDe(g('foot_tbl_dep'))) || corteDe(htmlDe(g('foot_tbl_dis'))) || corteDe(JSON.stringify(g('fig_tendencia') || ''));
+
+  // --- Indicadores nacionales ---
+  const k = leerKpis(htmlDe(g('kpi_row')));
+  const ct = k.casos_totales || {}, fa = k.total_de_fallecidos || {}, ho = k.hospitalizados || {};
+  const resumenNac = {
+    fecha_de_corte: corte && corte.fecha, hora_de_corte_peru: corte && corte.hora,
+    casos_totales: ct.total, casos_confirmados: (ct.sub || {}).confirmados, casos_probables: (ct.sub || {}).probables,
+    fallecidos_total: fa.total,
+    fallecidos_por_dengue: esLepto ? null : (fa.sub || {}).fallecido_por_dengue,
+    fallecidos_en_investigacion: esLepto ? null : (fa.sub || {}).en_investigacion,
+    fallecidos_confirmados: esLepto ? (fa.sub || {}).confirmados : null,
+    fallecidos_probables: esLepto ? (fa.sub || {}).probables : null,
+    hospitalizados: ho.total == null ? null : ho.total,
+    hospitalizados_confirmados: (ho.sub || {}).confirmados == null ? null : ho.sub.confirmados,
+    hospitalizados_probables: (ho.sub || {}).probables == null ? null : ho.sub.probables,
+    recuperados: k.casos_recuperados ? k.casos_recuperados.total : null,
+    gestantes: k.casos_gestantes ? k.casos_gestantes.total : null,
+  };
+
+  // --- Tendencia nacional ---
+  const tw = parseWidget(g('fig_tendencia'));
+  const tendencia = tw && tw.tipo === 'grafico' ? { categorias: tw.categorias, series: tw.series.map((s) => ({ nombre: s.nombre, valores: s.valores })) } : null;
+
+  // --- Tabla por departamento / DIRIS ---
+  const filasDep = filasDe(g('tbl_dep'));
+  const resumenFila = (f) => ({
+    casos_totales: f['Total de casos'], casos_confirmados: f.Confirmados, casos_probables: f.Probables,
+    fallecidos_total: f['Total de fallecidos'],
+    fallecidos_por_dengue: esLepto ? null : f['Relacionados a dengue'],
+    fallecidos_en_investigacion: esLepto ? null : f['En investigación'],
+    hospitalizados: f['Total de hospitalizados'] == null ? null : f['Total de hospitalizados'],
+    incidencia: f['Incidencia x 100 mil'],
+  });
+  const por_departamento = filasDep.map((f) => ({
+    Departamento: sinAst(f.Unidad), Confirmados: f.Confirmados, Probables: f.Probables,
+    'Total de casos': f['Total de casos'], 'Incidencia x 100 mil': f['Incidencia x 100 mil'],
+    'Total de hospitalizados': f['Total de hospitalizados'] == null ? null : f['Total de hospitalizados'],
+    'Total de fallecidos': f['Total de fallecidos'], 'Letalidad (%)': f['Letalidad (%)'],
+  }));
+
+  // --- Curvas por departamento (las tarjetas "tendencia territorial") ---
+  const curvas = {};
+  const grid = g('grid_territorial');
+  if (grid && grid.html) {
+    const nombres = [...grid.html.matchAll(/card-header[\s\S]*?<span[^>]*>([^<]+)<\/span>/g)].map((m) => sinAst(decodeEntities(m[1])));
+    const ids = [...grid.html.matchAll(/id="(tab-fig_terr_\d+)"/g)].map((m) => m[1]);
+    ids.forEach((id, i) => { const t = tendenciaTerritorial(v[id]); if (t && nombres[i]) curvas[nombres[i].toUpperCase()] = t; });
+  }
+
+  const departamentos = {}, diris = {};
+  let lima = null;
+  for (const f of filasDep) {
+    const nombre = sinAst(f.Unidad);
+    if (/^TOTAL$/i.test(nombre)) continue;
+    const r = resumenFila(f);
+    if (/^DIRIS/i.test(nombre)) {
+      diris[idDe(nombre)] = { nombre: nombreDiris(nombre), resumen: r };
+    } else {
+      departamentos[idDe(nombre)] = { nombre, resumen: r, tendencia_semanal: curvas[nombre.toUpperCase()] || null };
+    }
+    if (/^DIRIS|^LIMA REGI/i.test(nombre)) {
+      // Lima (departamento) = 4 DIRIS + Lima Región
+      lima = lima || { casos_totales: 0, casos_confirmados: 0, casos_probables: 0, fallecidos_total: 0, fallecidos_por_dengue: esLepto ? null : 0, fallecidos_en_investigacion: esLepto ? null : 0, hospitalizados: esLepto ? 0 : null };
+      for (const c of Object.keys(lima)) if (lima[c] !== null && typeof r[c] === 'number') lima[c] += r[c];
+    }
+  }
+  if (lima) departamentos.lima = { nombre: 'LIMA', resumen: lima, tendencia_semanal: curvas.LIMA || null };
+
+  // --- Distritos (mismo orden de columnas que la fuente anterior, más campos nuevos al final) ---
+  const por_distrito = filasDe(g('tbl_dis')).map((f) => ({
+    Departamento: f.Departamento, Provincia: f.Provincia, Distrito: f.Distrito,
+    'Casos*': f['Casos**'], 'Incidencia* x100mil': f['Incidencia** x100mil'], 'Fallecidos*': f['Fallecidos***'],
+    Confirmados: f.Confirmados == null ? null : f.Confirmados, Probables: f.Probables == null ? null : f.Probables,
+    Hospitalizados: f['Hospitalizados**'] == null ? null : f['Hospitalizados**'],
+    'Sin signos de alarma': f['Sin signos de alarma'] == null ? null : f['Sin signos de alarma'],
+    'Con signos de alarma': f['Con signos de alarma'] == null ? null : f['Con signos de alarma'],
+    Grave: f.Grave == null ? null : f.Grave,
+  }));
+
+  // --- Curso de vida y sexo ---
+  const filasEdad = filasDe(g('tbl_edad_sexo'));
+  const fila = (f) => ({ 'Casos total': f.Total, 'Casos confirmados': f.Confirmados, 'Casos probables': f.Secundario, '%': f['%'] });
+  const por_etapa_de_vida = filasEdad.filter((f) => /curso|etapa/i.test(f['Dimensión'])).map((f) => ({ 'Etapa de vida': f['Categoría'], ...fila(f) }));
+  const por_sexo = filasEdad.filter((f) => /sexo/i.test(f['Dimensión'])).map((f) => ({ Sexo: f['Categoría'], ...fila(f) }));
+
+  return {
+    fuente: 'CDC-MINSA - Sala situacional diaria (' + (esLepto ? 'leptospirosis' : 'dengue') + ')',
+    url: 'https://app7.dge.gob.pe/maps2/shiny_sala_diaria_web/?enf=' + enf,
+    enfermedad: enf,
+    extraido_en: new Date().toISOString(),
+    corte,
+    nacional: { nombre: 'Nacional', resumen: resumenNac, tendencia_semanal: tendencia, por_departamento, por_distrito, por_etapa_de_vida, por_sexo },
+    departamentos,
+    diris,
+  };
+}
+
 /** Versión liviana para el interactivo (~20 KB en vez de ~230 KB) */
 function resumir(d) {
   const tend = (t) => t && { categorias: t.categorias, series: t.series.map((s) => ({ nombre: s.nombre, valores: s.valores })) };
   const pag = (p) => ({ nombre: p.nombre, resumen: p.resumen, tendencia_semanal: tend(p.tendencia_semanal) });
   return {
-    fuente: d.fuente, url: d.url, corte: d.corte, extraido_en: d.extraido_en,
+    fuente: d.fuente, url: d.url, enfermedad: d.enfermedad || 'dengue', corte: d.corte, extraido_en: d.extraido_en,
     nacional: { ...pag(d.nacional), por_departamento: d.nacional.por_departamento, por_sexo: d.nacional.por_sexo, por_etapa_de_vida: d.nacional.por_etapa_de_vida },
     // Distritos en formato compacto para el buscador: [departamento, provincia, distrito, casos, incidencia, fallecidos, en_investigacion]
     distritos: (d.nacional.por_distrito || []).map((f) => {
@@ -210,6 +389,7 @@ function compactarAnterior(d) {
     return {
       casos_totales: s.casos_totales, casos_confirmados: s.casos_confirmados, casos_probables: s.casos_probables,
       fallecidos_por_dengue: s.fallecidos_por_dengue, fallecidos_en_investigacion: s.fallecidos_en_investigacion,
+      fallecidos_total: s.fallecidos_total, hospitalizados: s.hospitalizados,
     };
   };
   const mapa = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k, campos(v)]));
@@ -223,5 +403,5 @@ function compactarAnterior(d) {
   };
 }
 
-if (typeof module !== 'undefined') module.exports = { parseSalaDengue, resumir, fechaClave, compactarAnterior };
+if (typeof module !== 'undefined') module.exports = { parseSalaDengue, resumir, fechaClave, compactarAnterior, convertirShiny, leerKpis, corteDe };
 if (typeof window !== 'undefined') window.parseSalaDengue = parseSalaDengue;
