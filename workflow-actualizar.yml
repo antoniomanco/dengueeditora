@@ -1,0 +1,51 @@
+# Consulta la Sala Situacional Diaria del CDC-MINSA cada 10 minutos
+# y guarda los datos de dengue y leptospirosis en data/ (solo si cambiaron).
+# GitHub puede retrasar unos minutos las tareas programadas.
+name: Actualizar datos de dengue y leptospirosis
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch: # botón "Run workflow" para ejecutarlo a mano
+
+permissions:
+  contents: write
+
+concurrency:
+  group: actualizar-datos
+  cancel-in-progress: false
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Consultar la sala del Minsa
+        id: consulta
+        run: node scripts/actualizar.mjs
+        continue-on-error: true
+
+      - name: Guardar los datos si cambiaron
+        run: |
+          git config user.name "bot-datos-dengue"
+          git config user.email "bot-datos-dengue@users.noreply.github.com"
+          git add data
+          if git diff --cached --quiet; then
+            echo "Sin cambios"
+          else
+            git commit -m "Datos de dengue y leptospirosis $(date -u +'%Y-%m-%d %H:%M') UTC"
+            git pull --rebase --quiet || true
+            git push
+          fi
+
+      - name: Marcar error de la consulta
+        if: steps.consulta.outcome == 'failure'
+        run: |
+          echo "La consulta a la sala del Minsa falló. Revise el registro del paso 'Consultar la sala del Minsa'."
+          exit 1

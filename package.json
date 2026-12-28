@@ -1,12 +1,13 @@
 {
-  "name": "dengue-andina",
+  "name": "sala-dengue-datos",
   "version": "1.0.0",
-  "description": "Interactivo de dengue y leptospirosis: datos de la Sala Situacional Diaria del CDC-MINSA",
+  "private": true,
+  "description": "Datos de dengue y leptospirosis de la Sala Situacional Diaria del CDC-MINSA, actualizados con GitHub Actions",
   "engines": {
     "node": ">=22"
   },
-  "license": "MIT",
-  "dependencies": {
-    "@netlify/blobs": "^11.1.0"
-  }
+  "scripts": {
+    "actualizar": "node scripts/actualizar.mjs"
+  },
+  "license": "MIT"
 }

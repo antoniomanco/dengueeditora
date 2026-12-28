@@ -14,7 +14,7 @@
  *               '["ACK <idHex>"]'  confirma lo recibido
  */
 
-const WS_BASE = 'wss://app7.dge.gob.pe/maps2/shiny_sala_diaria_web/__sockjs__/';
+const WS_BASE = (typeof process !== 'undefined' && process.env && process.env.SALA_WS_BASE) || 'wss://app7.dge.gob.pe/maps2/shiny_sala_diaria_web/__sockjs__/';
 
 // Salidas que se piden; las demás se marcan ocultas para que el servidor no las calcule (el mapa pesa 1,3 MB)
 const VISIBLES = ['kpi_row', 'fig_tendencia', 'tbl_dep', 'tbl_dis', 'tbl_edad_sexo', 'grid_territorial', 'foot_tbl_dep', 'foot_tbl_dis', 'ctx_enf', 'es_lepto'];
